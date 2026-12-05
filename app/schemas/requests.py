@@ -186,8 +186,49 @@ class RejectWorkIn(BaseModel):
         description="Обязательный комментарий: что именно не решено",
     )
 
+    @field_validator("comment", mode="before")
+    @classmethod
+    def trim_comment(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
     model_config = ConfigDict(
         json_schema_extra={"example": {"comment": "Кран всё ещё подтекает после ухода мастера"}}
+    )
+
+
+class RejectWorkIn_Dispatcher(BaseModel):
+    reason: str = Field(
+        ...,
+        min_length=3,
+        max_length=500,
+        description="Обязательная причина: почему заявка была отклонена",
+    )
+    comment: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=500,
+        description="Дополнительный комментарий (опционально)",
+    )
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def trim_reason(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("comment", mode="before")
+    @classmethod
+    def trim_comment(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"reason": "Дом не относится к нашей управляющей компании"}}
     )
 
 
@@ -228,6 +269,8 @@ class DispatcherRequestItemOut(RequestSummaryOut):
     contact_phone: str | None = None
     master_id: int | None = None
     master_name: str | None = None
+    is_returned: bool = False
+    return_comment: str | None = None
     last_comment: str | None = None
 
 

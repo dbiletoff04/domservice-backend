@@ -63,14 +63,7 @@ async def create_resident_request(
     simulate_error: bool = False,
     idempotency_key: str | None = None,
 ) -> Request:
-    """
-    Подача заявки с определением УК по выбранному дому (Р2):
-    - проверяет категорию и дом;
-    - отклоняет дом без привязки к УК;
-    - проверяет обязательность контактов, если адрес отличается от профиля;
-    - атомарно сохраняет заявку (снимок house/address/apartment/company_id),
-      уникальный номер REQ-<id>, запись истории и уведомление в очередь.
-    """
+    """Подача заявки с определением УК по выбранному дому (Р2)."""
     submission_uuid: uuid.UUID | None = None
     fingerprint: str | None = None
 
@@ -131,7 +124,6 @@ async def create_resident_request(
             detail="Выбранный дом не привязан к управляющей компании. Заявка не может быть создана.",
         )
 
-    # Проверяем, отличается ли адрес от сохранённого адреса профиля жителя
     profile_matches = (
         user.profile_house_id is not None
         and user.profile_house_id == house.house_id
@@ -235,15 +227,6 @@ async def create_resident_request(
         .where(Request.request_id == new_request.request_id)
     )
     assert loaded is not None
-
-    logger.info(
-        "[REQUEST] Создана заявка %s (id=%s), дом=%s, УК=%s, другой_адрес=%s",
-        loaded.request_number,
-        loaded.request_id,
-        loaded.house_id,
-        loaded.company_id,
-        loaded.is_alternate_address,
-    )
     return loaded
 
 
@@ -313,6 +296,139 @@ async def get_request_detail_for_user(
             detail="Нет доступа: заявка не назначена этому мастеру",
         )
 
+    return req
+
+
+async def confirm_resident_request(
+    db: AsyncSession,
+    request_id: int,
+    user: CurrentUser,
+) -> Request:
+    """
+    Подтверждение выполнения работ жителем (F-08, ВИ-05):
+    - доступно только владельцу заявки (403 на чужую);
+    - допустимо только из статуса pending_confirmation (иначе 409);
+    - переводит в closed, пишет историю и ставит уведомление в очередь.
+    """
+    req = await db.scalar(select(Request).where(Request.request_id == request_id))
+    if req is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Заявка не найдена",
+        )
+    if req.resident_id != user.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Нет доступа к чужой заявке",
+        )
+    if req.status_code != "pending_confirmation":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Подтвердить выполнение можно только для заявки в статусе «Ожидает подтверждения»",
+        )
+
+    req.status_code = "closed"
+
+    try:
+        history_entry = RequestStatusHistory(
+            request_id=req.request_id,
+            from_status_code="pending_confirmation",
+            to_status_code="closed",
+            actor_id=user.user_id,
+            comment="Житель подтвердил выполнение работ",
+        )
+        db.add(history_entry)
+
+        enqueue_notification(
+            db=db,
+            request_id=req.request_id,
+            recipient_id=req.resident_id,
+            status_code="closed",
+            message_text=format_status_notification(
+                status_code="closed",
+                request_number=req.request_number,
+            ),
+        )
+
+        await db.commit()
+        await db.refresh(req)
+    except Exception:
+        await db.rollback()
+        raise
+
+    logger.info(
+        "[REQUEST] Житель user_id=%s подтвердил выполнение заявки %s (статус -> closed)",
+        user.user_id,
+        req.request_number,
+    )
+    return req
+
+
+async def reject_resident_request(
+    db: AsyncSession,
+    request_id: int,
+    user: CurrentUser,
+    comment: str,
+) -> Request:
+    """
+    Возврат заявки жителем («Проблема не решена», F-08, F-09, ВИ-05):
+    - доступно только владельцу заявки (403 на чужую);
+    - допустимо только из статуса pending_confirmation (иначе 409);
+    - переводит в returned, сохраняет комментарий в истории (виден диспетчеру и мастеру)
+      и ставит уведомление в очередь.
+    """
+    req = await db.scalar(select(Request).where(Request.request_id == request_id))
+    if req is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Заявка не найдена",
+        )
+    if req.resident_id != user.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Нет доступа к чужой заявке",
+        )
+    if req.status_code != "pending_confirmation":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Вернуть на доработку можно только заявку в статусе «Ожидает подтверждения»",
+        )
+
+    req.status_code = "returned"
+
+    try:
+        history_entry = RequestStatusHistory(
+            request_id=req.request_id,
+            from_status_code="pending_confirmation",
+            to_status_code="returned",
+            actor_id=user.user_id,
+            comment=comment,
+        )
+        db.add(history_entry)
+
+        enqueue_notification(
+            db=db,
+            request_id=req.request_id,
+            recipient_id=req.resident_id,
+            status_code="returned",
+            message_text=format_status_notification(
+                status_code="returned",
+                request_number=req.request_number,
+            ),
+        )
+
+        await db.commit()
+        await db.refresh(req)
+    except Exception:
+        await db.rollback()
+        raise
+
+    logger.info(
+        "[REQUEST] Житель user_id=%s вернул заявку %s (статус -> returned, comment=%s)",
+        user.user_id,
+        req.request_number,
+        comment,
+    )
     return req
 
 

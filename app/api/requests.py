@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -15,11 +15,13 @@ from app.schemas.requests import (
     StatusHistoryItemOut,
 )
 from app.services.request_service import (
+    confirm_resident_request,
     create_resident_request,
     format_actor_name,
     format_deadline,
     get_request_detail_for_user,
     list_resident_requests,
+    reject_resident_request,
 )
 
 router = APIRouter(prefix="/requests", tags=["Заявки жителя (F-02, F-03, F-04, F-08)"])
@@ -34,9 +36,7 @@ router = APIRouter(prefix="/requests", tags=["Заявки жителя (F-02, F
     description=(
         "**Доступ:** только `resident`.\n\n"
         "Определяет УК-получателя по выбранному дому (`house_id`), сохраняет адрес и УК в самой заявке, "
-        "присваивает номер `REQ-...`, добавляет первую запись истории и ставит уведомление в очередь.\n\n"
-        "Если дом не привязан к УК — возвращает `400`. "
-        "Если адрес отличается от адреса профиля — требует `contact_name` и `contact_phone`."
+        "присваивает номер `REQ-...`, добавляет первую запись истории и ставит уведомление в очередь."
     ),
 )
 async def create_request(
@@ -202,27 +202,27 @@ async def get_request_detail(
     response_model=RequestStatusActionOut,
     responses=standard_error_responses(401, 403, 404, 409),
     summary="Подтвердить выполнение работ (житель)",
-    description="**Доступ:** `resident` (только своя заявка). Переводит статус из `pending_confirmation` в `closed`.",
+    description=(
+        "**Доступ:** `resident` (только своя заявка).\n\n"
+        "Допустимо только из статуса `pending_confirmation` («Ожидает подтверждения»). "
+        "Закрывает заявку (`closed`), записывает историю и ставит уведомление в очередь."
+    ),
 )
 async def confirm_work(
     request_id: int,
-    payload: ConfirmWorkIn,
+    payload: ConfirmWorkIn = Body(default_factory=ConfirmWorkIn),
     user: CurrentUser = Depends(require_roles("resident")),
+    db: AsyncSession = Depends(get_db),
 ) -> RequestStatusActionOut:
-    if request_id == 999:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
-    if request_id == 200:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Доступ к чужой заявке запрещён")
-    if request_id == 100:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Нельзя подтвердить заявку, пока мастер не отметил выполнение",
-        )
+    updated = await confirm_resident_request(db=db, request_id=request_id, user=user)
     return RequestStatusActionOut(
-        request_id=request_id,
-        request_number=f"REQ-{request_id}",
-        status=RequestStatusCode.CLOSED,
-        status_name=STATUS_NAMES[RequestStatusCode.CLOSED],
+        request_id=updated.request_id,
+        request_number=updated.request_number,
+        status=RequestStatusCode(updated.status_code),
+        status_name=STATUS_NAMES[RequestStatusCode(updated.status_code)],
+        master_id=updated.master_id,
+        deadline_at=updated.deadline_at,
+        deadline_display=format_deadline(updated.deadline_at),
     )
 
 
@@ -231,21 +231,32 @@ async def confirm_work(
     response_model=RequestStatusActionOut,
     responses=standard_error_responses(401, 403, 404, 409),
     summary="Вернуть заявку — «Проблема не решена» (житель)",
-    description="**Доступ:** `resident` (только своя заявка). Требует обязательный `comment`. Переводит в `returned`.",
+    description=(
+        "**Доступ:** `resident` (только своя заявка).\n\n"
+        "Допустимо только из статуса `pending_confirmation`. Проверяет обязательный `comment` по схеме Д6 "
+        "(очистка крайних пробелов, 3–500 символов), переводит заявку в `returned`, сохраняет комментарий в истории "
+        "и передаёт его диспетчеру и мастеру."
+    ),
 )
 async def reject_work(
     request_id: int,
     payload: RejectWorkIn,
     user: CurrentUser = Depends(require_roles("resident")),
+    db: AsyncSession = Depends(get_db),
 ) -> RequestStatusActionOut:
-    if request_id == 999:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
-    if request_id == 200:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Доступ к чужой заявке запрещён")
-    return RequestStatusActionOut(
+    updated = await reject_resident_request(
+        db=db,
         request_id=request_id,
-        request_number=f"REQ-{request_id}",
-        status=RequestStatusCode.RETURNED,
-        status_name=STATUS_NAMES[RequestStatusCode.RETURNED],
+        user=user,
+        comment=payload.comment,
+    )
+    return RequestStatusActionOut(
+        request_id=updated.request_id,
+        request_number=updated.request_number,
+        status=RequestStatusCode(updated.status_code),
+        status_name=STATUS_NAMES[RequestStatusCode(updated.status_code)],
+        master_id=updated.master_id,
+        deadline_at=updated.deadline_at,
+        deadline_display=format_deadline(updated.deadline_at),
         comment=payload.comment,
     )

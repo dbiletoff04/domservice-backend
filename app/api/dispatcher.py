@@ -27,10 +27,11 @@ router = APIRouter(prefix="/dispatcher", tags=["Диспетчер УК (F-06, F
     "/requests",
     response_model=list[DispatcherRequestItemOut],
     responses=standard_error_responses(401, 403),
-    summary="Реестр заявок своей УК",
+    summary="Реестр заявок своей УК (включая возвращённые)",
     description=(
         "**Доступ:** `dispatcher`.\n\n"
-        "Возвращает заявки только управляющей компании текущего диспетчера (с пометкой о другом адресе и контактах). "
+        "Возвращает заявки только управляющей компании текущего диспетчера "
+        "(с отметкой `is_returned` и причиной возврата `return_comment` из истории). "
         "Для списка «Возвращённые» передайте `?status=returned`."
     ),
 )
@@ -48,6 +49,11 @@ async def get_dispatcher_requests(
     for req in rows:
         sorted_history = sorted(req.history, key=lambda h: h.changed_at)
         last_comment = sorted_history[-1].comment if sorted_history else None
+        returned_entries = [
+            h for h in sorted_history if h.to_status_code == "returned"
+        ]
+        is_returned = len(returned_entries) > 0
+        return_comment = returned_entries[-1].comment if returned_entries else None
         master_name = (
             (req.master.full_name or req.master.phone) if req.master else None
         )
@@ -76,6 +82,8 @@ async def get_dispatcher_requests(
                 contact_phone=req.contact_phone,
                 master_id=req.master_id,
                 master_name=master_name,
+                is_returned=is_returned,
+                return_comment=return_comment,
                 last_comment=last_comment,
             )
         )
@@ -151,11 +159,11 @@ async def create_request_by_phone_endpoint(
     "/requests/{request_id}/assign",
     response_model=RequestStatusActionOut,
     responses=standard_error_responses(400, 401, 403, 404, 409),
-    summary="Назначить мастера и срок выполнения",
+    summary="Назначить или переназначить мастера и срок выполнения",
     description=(
         "**Доступ:** `dispatcher`.\n\n"
-        "Проверяет, что заявка и мастер относятся к УК диспетчера. "
-        "Переводит заявку в `master_assigned`, записывает историю и ставит уведомление жителю в очередь."
+        "Разрешено из статусов `accepted`, `returned` (повторное назначение) и `master_assigned`. "
+        "Проверяет, что заявка и мастер относятся к УК диспетчера."
     ),
 )
 async def assign_master(

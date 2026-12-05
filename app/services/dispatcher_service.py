@@ -81,12 +81,7 @@ async def create_request_by_phone(
     dispatcher: CurrentUser,
     payload: DispatcherCreateRequestIn,
 ) -> Request:
-    """
-    Регистрация заявки диспетчером по телефонному звонку:
-    - проверяет категорию и выбранный дом (должен относиться к УК диспетчера);
-    - находит или создаёт жителя по номеру телефона;
-    - сохраняет заявку (снимок адреса и УК), историю и уведомление в одной транзакции.
-    """
+    """Регистрация заявки диспетчером по телефонному звонку."""
     company_id = _require_dispatcher_company(dispatcher)
     resident_phone = normalize_phone(payload.phone)
 
@@ -228,13 +223,6 @@ async def create_request_by_phone(
         .where(Request.request_id == new_request.request_id)
     )
     assert loaded is not None
-
-    logger.info(
-        "[DISPATCHER] Зарегистрирована заявка по звонку %s (УК=%s, дом=%s)",
-        loaded.request_number,
-        loaded.company_id,
-        loaded.house_id,
-    )
     return loaded
 
 
@@ -245,10 +233,8 @@ async def assign_master_to_request(
     payload: AssignMasterIn,
 ) -> Request:
     """
-    Назначает мастера и плановый срок на заявку своей УК:
-    - проверяет принадлежность заявки к УК диспетчера;
-    - проверяет, что выбранный пользователь — мастер той же УК;
-    - обновляет статус на master_assigned, пишет историю и ставит уведомление жителю.
+    Назначает или повторно назначает мастера и плановый срок на заявку своей УК.
+    Допустимо только для статусов accepted, returned и master_assigned (переназначение).
     """
     company_id = _require_dispatcher_company(dispatcher)
 
@@ -265,7 +251,7 @@ async def assign_master_to_request(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Нет доступа к заявке другой управляющей компании",
         )
-    if req.status_code in {"closed", "rejected", "pending_confirmation"}:
+    if req.status_code not in {"accepted", "returned", "master_assigned"}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Нельзя назначить мастера для заявки в статусе «{req.status_code}»",
@@ -297,13 +283,19 @@ async def assign_master_to_request(
     req.status_code = "master_assigned"
     deadline_str = format_deadline(req.deadline_at)
 
+    history_comment = (
+        f"Повторное назначение после возврата: мастер {master_name}, срок: {deadline_str}"
+        if old_status == "returned"
+        else f"Назначен мастер {master_name}, срок: {deadline_str}"
+    )
+
     try:
         history_entry = RequestStatusHistory(
             request_id=req.request_id,
             from_status_code=old_status,
             to_status_code="master_assigned",
             actor_id=dispatcher.user_id,
-            comment=f"Назначен мастер {master_name}, срок: {deadline_str}",
+            comment=history_comment,
         )
         db.add(history_entry)
 

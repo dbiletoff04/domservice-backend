@@ -21,12 +21,14 @@ logging.basicConfig(
 FIELD_LABELS = {
     "address": "адрес",
     "apartment": "номер квартиры",
+    "house_id": "дом",
     "category_id": "категорию проблемы",
     "description": "описание проблемы",
     "phone": "номер телефона",
     "full_name": "ФИО",
     "code": "СМС-код",
     "comment": "комментарий",
+    "reason": "причина отклонения",
 }
 
 
@@ -49,11 +51,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.6.0",
+    version="0.7.0",
     description=(
         "Модульный монолит сервиса подачи и отслеживания заявок жителей в УК.\n\n"
         "**Статусы заявок:** `accepted` (Принята), `master_assigned` (Мастер назначен), "
-        "`pending_confirmation` (Ожидает подтверждения), `closed` (Закрыта), `returned` (Возвращена)."
+        "`pending_confirmation` (Ожидает подтверждения), `closed` (Закрыта), "
+        "`returned` (Возвращена), `rejected` (Отклонена)."
     ),
     lifespan=lifespan,
 )
@@ -71,11 +74,18 @@ async def validation_exception_handler(
         field = str(loc[-1]) if loc else "поле"
         label = FIELD_LABELS.get(field, field)
         msg = str(err.get("msg", "Некорректное значение"))
+        ctx = err.get("ctx") or {}
 
         if msg.startswith("Value error, "):
             msg = msg.removeprefix("Value error, ")
         elif err.get("type") == "missing":
             msg = f"Не заполнено обязательное поле: {label}"
+        elif err.get("type") == "string_too_short":
+            min_len = ctx.get("min_length", 1)
+            msg = f"Поле «{label}» должно содержать минимум {min_len} символов"
+        elif err.get("type") == "string_too_long":
+            max_len = ctx.get("max_length", 500)
+            msg = f"Поле «{label}» слишком длинное (максимум {max_len} символов)"
         elif err.get("type") in {"int_parsing", "int_type"}:
             msg = f"Поле «{label}» должно быть целым числом"
         elif err.get("type") == "greater_than_equal":
