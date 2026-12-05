@@ -97,10 +97,8 @@ SEED_CATEGORIES = [
 async def init_db() -> None:
     """Создаёт таблицы, мигрирует существующую БД к схеме Р2 и наполняет справочники."""
     async with engine.begin() as conn:
-        # 1. Создаём отсутствующие таблицы (в т.ч. house)
         await conn.run_sync(Base.metadata.create_all)
 
-        # 2. Безопасное добавление новых колонок в существующие таблицы
         await conn.execute(
             text(
                 "ALTER TABLE app_user "
@@ -142,7 +140,6 @@ async def init_db() -> None:
             )
         )
 
-        # 3. Перенос существующих адресов заявок в справочник house перед NOT NULL
         await conn.execute(
             text(
                 "INSERT INTO house (address, company_id) "
@@ -171,7 +168,6 @@ async def init_db() -> None:
                 text("ALTER TABLE request ALTER COLUMN house_id SET NOT NULL")
             )
 
-        # 4. Ограничения целостности Р2 (идемпотентно)
         await conn.execute(
             text(
                 "DO $$ BEGIN "
@@ -192,7 +188,6 @@ async def init_db() -> None:
             )
         )
 
-    # 5. Наполнение справочников
     async with async_session_factory() as session:
         await session.execute(
             pg_insert(UserRole)
@@ -242,9 +237,9 @@ async def init_db() -> None:
         )
         await session.flush()
 
+        now = datetime.now(timezone.utc)
         users_count = await session.scalar(select(func.count(AppUser.user_id)))
         if users_count == 0:
-            now = datetime.now(timezone.utc)
             seed_users = [
                 {
                     "phone": "79001112233",
@@ -268,13 +263,6 @@ async def init_db() -> None:
                     "consent_at": now,
                 },
                 {
-                    "phone": "79008889900",
-                    "full_name": "Козлова Елена (Диспетчер УК 2)",
-                    "role_code": "dispatcher",
-                    "company_id": uk2_id,
-                    "consent_at": now,
-                },
-                {
                     "phone": "79002223344",
                     "full_name": "Мастеров Алексей (Мастер 1)",
                     "role_code": "master",
@@ -294,5 +282,28 @@ async def init_db() -> None:
                 .values(seed_users)
                 .on_conflict_do_nothing(index_elements=["phone"])
             )
+
+        # Гарантируем наличие тестовых сотрудников второй УК для проверки изоляции компаний
+        uk2_staff = [
+            {
+                "phone": "79008889900",
+                "full_name": "Козлова Елена (Диспетчер УК 2)",
+                "role_code": "dispatcher",
+                "company_id": uk2_id,
+                "consent_at": now,
+            },
+            {
+                "phone": "79008889911",
+                "full_name": "Морозов Сергей (Мастер УК 2)",
+                "role_code": "master",
+                "company_id": uk2_id,
+                "consent_at": now,
+            },
+        ]
+        await session.execute(
+            pg_insert(AppUser)
+            .values(uk2_staff)
+            .on_conflict_do_nothing(index_elements=["phone"])
+        )
 
         await session.commit()

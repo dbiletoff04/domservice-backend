@@ -70,16 +70,33 @@ class CreateRequestIn(BaseModel):
 
 
 class DispatcherCreateRequestIn(CreateRequestIn):
-    phone: str = Field(..., min_length=10, max_length=20, description="Телефон звонящего жителя")
+    phone: str = Field(..., min_length=1, max_length=20, description="Телефон звонящего жителя")
+    resident_name: str | None = Field(
+        default=None,
+        max_length=128,
+        description="ФИО жителя (если обращается впервые по телефону)",
+    )
+
+    @field_validator("resident_name")
+    @classmethod
+    def validate_resident_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.strip().split())
+        return cleaned or None
 
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
                 "phone": "79001112233",
+                "resident_name": "Иванов Иван",
                 "house_id": 1,
                 "apartment": "42",
                 "category_id": 1,
                 "description": "Заявка принята по телефону: свищ на трубе",
+                "is_alternate_address": False,
+                "contact_name": None,
+                "contact_phone": None,
             }
         }
     )
@@ -166,7 +183,7 @@ class RejectWorkIn(BaseModel):
         ...,
         min_length=3,
         max_length=500,
-        description="Обязательный комментарий: что именно не решена проблема",
+        description="Обязательный комментарий: что именно не решено",
     )
 
     model_config = ConfigDict(
@@ -175,7 +192,7 @@ class RejectWorkIn(BaseModel):
 
 
 class AssignMasterIn(BaseModel):
-    master_id: int = Field(..., ge=1, description="ID мастера")
+    master_id: int = Field(..., ge=1, description="ID мастера своей УК")
     deadline_at: datetime | None = Field(
         default=None, description="Плановый срок выполнения (если не задан — «Уточняется»)"
     )
@@ -183,8 +200,8 @@ class AssignMasterIn(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
-                "master_id": 5,
-                "deadline_at": "2026-11-12T12:00:00+03:00",
+                "master_id": 4,
+                "deadline_at": "2026-12-02T12:00:00+03:00",
             }
         }
     )
@@ -206,8 +223,19 @@ class RequestStatusActionOut(BaseModel):
 
 
 class DispatcherRequestItemOut(RequestSummaryOut):
+    resident_phone: str | None = None
+    contact_name: str | None = None
+    contact_phone: str | None = None
+    master_id: int | None = None
     master_name: str | None = None
     last_comment: str | None = None
+
+
+class MasterOptionOut(BaseModel):
+    user_id: int
+    full_name: str | None = None
+    phone: str
+    company_id: int
 
 
 class MasterTaskItemOut(BaseModel):
