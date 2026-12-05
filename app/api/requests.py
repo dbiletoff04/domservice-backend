@@ -29,14 +29,14 @@ router = APIRouter(prefix="/requests", tags=["Заявки жителя (F-02, F
     "",
     response_model=RequestCreatedOut,
     status_code=status.HTTP_201_CREATED,
-    responses=standard_error_responses(400, 401, 403, 409),
-    summary="Создать заявку (житель)",
+    responses=standard_error_responses(400, 401, 403, 404, 409),
+    summary="Создать заявку с привязкой к дому и УК (житель)",
     description=(
-        "**Доступ:** только `resident`. Атомарно создаёт заявку со статусом `accepted`, "
+        "**Доступ:** только `resident`.\n\n"
+        "Определяет УК-получателя по выбранному дому (`house_id`), сохраняет адрес и УК в самой заявке, "
         "присваивает номер `REQ-...`, добавляет первую запись истории и ставит уведомление в очередь.\n\n"
-        "Поддерживает заголовок `Idempotency-Key` (UUID) — повторный запрос с тем же ключом и данными "
-        "не создаст дубликат и вернёт прежний номер заявки (Р8).\n\n"
-        "Параметр `simulate_error=true` (при `APP_DEBUG=true`) позволяет проверить откат транзакции при сбое (`NFR-03`)."
+        "Если дом не привязан к УК — возвращает `400`. "
+        "Если адрес отличается от адреса профиля — требует `contact_name` и `contact_phone`."
     ),
 )
 async def create_request(
@@ -63,6 +63,14 @@ async def create_request(
     return RequestCreatedOut(
         request_id=created.request_id,
         request_number=created.request_number,
+        house_id=created.house_id,
+        address=created.address,
+        apartment=created.apartment,
+        company_id=created.company_id,
+        company_name=created.company.name if created.company else "",
+        is_alternate_address=created.is_alternate_address,
+        contact_name=created.contact_name,
+        contact_phone=created.contact_phone,
         status=RequestStatusCode(created.status_code),
         status_name=STATUS_NAMES[RequestStatusCode(created.status_code)],
         deadline_display=format_deadline(created.deadline_at),
@@ -93,8 +101,12 @@ async def get_my_requests(
             request_id=req.request_id,
             request_number=req.request_number,
             category_name=req.category.name if req.category else "",
+            house_id=req.house_id,
             address=req.address,
             apartment=req.apartment,
+            company_id=req.company_id,
+            company_name=req.company.name if req.company else "",
+            is_alternate_address=req.is_alternate_address,
             status=RequestStatusCode(req.status_code),
             status_name=(
                 req.status.name
@@ -113,7 +125,7 @@ async def get_my_requests(
     "/{request_id}",
     response_model=RequestDetailOut,
     responses=standard_error_responses(401, 403, 404),
-    summary="Карточка заявки (подробности, срок и история статусов)",
+    summary="Карточка заявки (подробности, УК, контакты, срок и история статусов)",
     description=(
         "**Доступ:** `resident` (только своя), `dispatcher` (заявки своей УК), `master` (только назначенная).\n\n"
         "При попытке открыть чужую заявку возвращает `403 Forbidden` («Нет доступа к чужой заявке», `NFR-07`)."
@@ -154,8 +166,14 @@ async def get_request_detail(
     return RequestDetailOut(
         request_id=req.request_id,
         request_number=req.request_number,
+        house_id=req.house_id,
         address=req.address,
         apartment=req.apartment,
+        company_id=req.company_id,
+        company_name=req.company.name if req.company else "",
+        is_alternate_address=req.is_alternate_address,
+        contact_name=req.contact_name,
+        contact_phone=req.contact_phone,
         category_id=req.category_id,
         category_name=req.category.name if req.category else "",
         description=req.description,

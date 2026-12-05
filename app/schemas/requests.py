@@ -1,34 +1,35 @@
 from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from app.core.messages import UI_ERROR_PLACE_REQUIRED
 from app.schemas.common import RequestStatusCode
 
 
 class CreateRequestIn(BaseModel):
-    address: str = Field(..., description="Адрес дома (не пустой, до 255 символов)")
+    house_id: int = Field(..., ge=1, description="ID дома из справочника /api/references/houses")
     apartment: str = Field(..., description="Номер квартиры (не пустой, до 16 символов)")
     category_id: int = Field(..., ge=1, description="ID категории проблемы")
     description: str = Field(..., description="Описание проблемы (не пустое, до 1000 символов)")
-
-    @field_validator("address")
-    @classmethod
-    def validate_address(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError(UI_ERROR_PLACE_REQUIRED)
-        if len(cleaned) < 3:
-            raise ValueError("Адрес слишком короткий (минимум 3 символа)")
-        if len(cleaned) > 255:
-            raise ValueError("Адрес слишком длинный (максимум 255 символов)")
-        return cleaned
+    is_alternate_address: bool = Field(
+        default=False,
+        description="Признак подачи заявки по адресу, отличному от адреса профиля",
+    )
+    contact_name: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Имя контактного лица на месте (обязательно, если адрес отличается от профиля)",
+    )
+    contact_phone: str | None = Field(
+        default=None,
+        max_length=20,
+        description="Телефон контактного лица на месте (обязательно, если адрес отличается от профиля)",
+    )
 
     @field_validator("apartment")
     @classmethod
     def validate_apartment(cls, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError(UI_ERROR_PLACE_REQUIRED)
+            raise ValueError("Укажите номер квартиры")
         if len(cleaned) > 16:
             raise ValueError("Номер квартиры слишком длинный (максимум 16 символов)")
         return cleaned
@@ -45,13 +46,24 @@ class CreateRequestIn(BaseModel):
             raise ValueError("Описание проблемы слишком длинное (максимум 1000 символов)")
         return cleaned
 
+    @field_validator("contact_name")
+    @classmethod
+    def validate_contact_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.strip().split())
+        return cleaned or None
+
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
-                "address": "г. Волжский, ул. Ленина, д. 97",
+                "house_id": 1,
                 "apartment": "42",
                 "category_id": 1,
                 "description": "Протекает кран на кухне под раковиной",
+                "is_alternate_address": False,
+                "contact_name": None,
+                "contact_phone": None,
             }
         }
     )
@@ -63,8 +75,8 @@ class DispatcherCreateRequestIn(CreateRequestIn):
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
-                "phone": "+79001112233",
-                "address": "г. Волжский, ул. Ленина, д. 97",
+                "phone": "79001112233",
+                "house_id": 1,
                 "apartment": "42",
                 "category_id": 1,
                 "description": "Заявка принята по телефону: свищ на трубе",
@@ -76,6 +88,14 @@ class DispatcherCreateRequestIn(CreateRequestIn):
 class RequestCreatedOut(BaseModel):
     request_id: int
     request_number: str
+    house_id: int
+    address: str
+    apartment: str
+    company_id: int
+    company_name: str
+    is_alternate_address: bool = False
+    contact_name: str | None = None
+    contact_phone: str | None = None
     status: RequestStatusCode
     status_name: str
     deadline_display: str = "Уточняется"
@@ -87,8 +107,12 @@ class RequestSummaryOut(BaseModel):
     request_id: int
     request_number: str
     category_name: str
+    house_id: int
     address: str
     apartment: str
+    company_id: int
+    company_name: str
+    is_alternate_address: bool = False
     status: RequestStatusCode
     status_name: str
     deadline_at: datetime | None = None
@@ -109,8 +133,14 @@ class StatusHistoryItemOut(BaseModel):
 class RequestDetailOut(BaseModel):
     request_id: int
     request_number: str
+    house_id: int
     address: str
     apartment: str
+    company_id: int
+    company_name: str
+    is_alternate_address: bool = False
+    contact_name: str | None = None
+    contact_phone: str | None = None
     category_id: int
     category_name: str
     description: str
@@ -136,7 +166,7 @@ class RejectWorkIn(BaseModel):
         ...,
         min_length=3,
         max_length=500,
-        description="Обязательный комментарий: что именно не решено",
+        description="Обязательный комментарий: что именно не решена проблема",
     )
 
     model_config = ConfigDict(

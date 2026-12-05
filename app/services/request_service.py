@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -16,10 +16,11 @@ from app.core.messages import (
     format_status_notification,
 )
 from app.core.security import CurrentUser
-from app.models.references import House, ManagementCompany, ProblemCategory
+from app.models.references import House, ProblemCategory
 from app.models.request import Request, RequestStatusHistory
 from app.models.user import AppUser
 from app.schemas.requests import CreateRequestIn, DemoChangeStatusIn
+from app.services.auth_service import normalize_phone
 from app.services.notification_service import enqueue_notification
 
 logger = logging.getLogger("domservice.requests")
@@ -48,8 +49,9 @@ def format_actor_name(actor: AppUser | None) -> str:
 
 def build_submission_fingerprint(user_id: int, payload: CreateRequestIn) -> str:
     raw = (
-        f"{user_id}|{payload.category_id}|{payload.address}|"
-        f"{payload.apartment}|{payload.description}"
+        f"{user_id}|{payload.category_id}|{payload.house_id}|{payload.apartment}|"
+        f"{payload.is_alternate_address}|{payload.contact_name or ''}|"
+        f"{payload.contact_phone or ''}|{payload.description}"
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -62,8 +64,12 @@ async def create_resident_request(
     idempotency_key: str | None = None,
 ) -> Request:
     """
-    Атомарно (в одной транзакции) сохраняет заявку с номером REQ-<id>,
-    первую запись истории и уведомление в очередь (NFR-03).
+    Подача заявки с определением УК по выбранному дому (Р2):
+    - проверяет категорию и дом;
+    - отклоняет дом без привязки к УК;
+    - проверяет обязательность контактов, если адрес отличается от профиля;
+    - атомарно сохраняет заявку (снимок house/address/apartment/company_id),
+      уникальный номер REQ-<id>, запись истории и уведомление в очередь.
     """
     submission_uuid: uuid.UUID | None = None
     fingerprint: str | None = None
@@ -79,7 +85,12 @@ async def create_resident_request(
 
         fingerprint = build_submission_fingerprint(user.user_id, payload)
         existing = await db.scalar(
-            select(Request).where(
+            select(Request)
+            .options(
+                selectinload(Request.company),
+                selectinload(Request.house),
+            )
+            .where(
                 Request.resident_id == user.user_id,
                 Request.submission_key == submission_uuid,
             )
@@ -105,31 +116,42 @@ async def create_resident_request(
         )
 
     house = await db.scalar(
-        select(House).where(
-            func.lower(func.trim(House.address)) == payload.address.strip().lower()
-        )
+        select(House)
+        .options(selectinload(House.company))
+        .where(House.house_id == payload.house_id)
     )
-
-    if house is not None:
-        if house.company_id is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Выбранный дом не привязан к управляющей компании",
-            )
-        company_id = house.company_id
-    else:
-        company = await db.scalar(
-            select(ManagementCompany).order_by(ManagementCompany.company_id.asc())
+    if house is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Выбранный дом не найден в справочнике",
         )
-        if company is None:
+    if house.company_id is None or house.company is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Выбранный дом не привязан к управляющей компании. Заявка не может быть создана.",
+        )
+
+    # Проверяем, отличается ли адрес от сохранённого адреса профиля жителя
+    profile_matches = (
+        user.profile_house_id is not None
+        and user.profile_house_id == house.house_id
+        and (user.profile_apartment or "").strip().lower() == payload.apartment.lower()
+    )
+    if user.profile_house_id is not None:
+        is_alternate = payload.is_alternate_address or (not profile_matches)
+    else:
+        is_alternate = payload.is_alternate_address
+
+    contact_name: str | None = None
+    contact_phone: str | None = None
+    if is_alternate:
+        if not payload.contact_name or not payload.contact_phone or not payload.contact_phone.strip():
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="В системе не настроена управляющая компания",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="При подаче заявки по другому адресу укажите имя и телефон контактного лица",
             )
-        company_id = company.company_id
-        house = House(address=payload.address.strip(), company_id=company_id)
-        db.add(house)
-        await db.flush()
+        contact_name = payload.contact_name
+        contact_phone = normalize_phone(payload.contact_phone)
 
     temp_number = f"TMP-{secrets.token_hex(5)}"
     new_request = Request(
@@ -137,12 +159,14 @@ async def create_resident_request(
         submission_key=submission_uuid,
         submission_fingerprint=fingerprint,
         resident_id=user.user_id,
-        company_id=company_id,
+        company_id=house.company_id,
         house_id=house.house_id,
         category_id=category.category_id,
         address=house.address,
         apartment=payload.apartment,
-        is_alternate_address=False,
+        is_alternate_address=is_alternate,
+        contact_name=contact_name,
+        contact_phone=contact_phone,
         description=payload.description,
         status_code="accepted",
     )
@@ -153,12 +177,17 @@ async def create_resident_request(
 
         new_request.request_number = f"REQ-{new_request.request_id}"
 
+        history_comment = (
+            f"Заявка создана жителем (другой адрес, контакт: {contact_name})"
+            if is_alternate
+            else "Заявка создана жителем"
+        )
         history_entry = RequestStatusHistory(
             request_id=new_request.request_id,
             from_status_code=None,
             to_status_code="accepted",
             actor_id=user.user_id,
-            comment="Заявка создана жителем",
+            comment=history_comment,
         )
         db.add(history_entry)
         await db.flush()
@@ -180,7 +209,6 @@ async def create_resident_request(
         )
 
         await db.commit()
-        await db.refresh(new_request)
     except HTTPException:
         await db.rollback()
         raise
@@ -196,7 +224,27 @@ async def create_resident_request(
             detail=UI_ERROR_SEND_FAILED,
         ) from exc
 
-    return new_request
+    loaded = await db.scalar(
+        select(Request)
+        .options(
+            selectinload(Request.company),
+            selectinload(Request.house),
+            selectinload(Request.category),
+            selectinload(Request.status),
+        )
+        .where(Request.request_id == new_request.request_id)
+    )
+    assert loaded is not None
+
+    logger.info(
+        "[REQUEST] Создана заявка %s (id=%s), дом=%s, УК=%s, другой_адрес=%s",
+        loaded.request_number,
+        loaded.request_id,
+        loaded.house_id,
+        loaded.company_id,
+        loaded.is_alternate_address,
+    )
+    return loaded
 
 
 async def list_resident_requests(
@@ -204,11 +252,14 @@ async def list_resident_requests(
     user: CurrentUser,
     status_filter: str | None = None,
 ) -> list[Request]:
+    """Возвращает только заявки текущего жителя (от новых к старым)."""
     stmt = (
         select(Request)
         .options(
             selectinload(Request.category),
             selectinload(Request.status),
+            selectinload(Request.company),
+            selectinload(Request.house),
         )
         .where(Request.resident_id == user.user_id)
     )
@@ -224,11 +275,14 @@ async def get_request_detail_for_user(
     request_id: int,
     user: CurrentUser,
 ) -> Request:
+    """Возвращает полную карточку заявки с проверкой доступа по ролям (NFR-07)."""
     stmt = (
         select(Request)
         .options(
             selectinload(Request.category),
             selectinload(Request.status),
+            selectinload(Request.company),
+            selectinload(Request.house),
             selectinload(Request.master),
             selectinload(Request.resident),
             selectinload(Request.history).selectinload(RequestStatusHistory.actor),
