@@ -64,12 +64,51 @@ class RegisterRequest(BaseModel):
     )
 
 
+class UpdateProfileAddressIn(BaseModel):
+    house_id: int = Field(..., ge=1, description="ID дома из справочника /api/references/houses")
+    apartment: str = Field(..., description="Номер квартиры (1–16 символов)")
+
+    @field_validator("apartment")
+    @classmethod
+    def validate_apartment(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Укажите номер квартиры")
+        if len(cleaned) > 16:
+            raise ValueError("Номер квартиры слишком длинный (максимум 16 символов)")
+        return cleaned
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "house_id": 1,
+                "apartment": "42",
+            }
+        }
+    )
+
+
 class UserProfile(BaseModel):
     user_id: int
     phone: str
     full_name: str | None = None
     role: UserRoleCode
     company_id: int | None = None
+    profile_house_id: int | None = Field(
+        default=None, description="ID сохранённого дома в профиле жителя"
+    )
+    profile_address: str | None = Field(
+        default=None, description="Адрес сохранённого дома из справочника"
+    )
+    profile_apartment: str | None = Field(
+        default=None, description="Номер квартиры в профиле жителя"
+    )
+    profile_company_id: int | None = Field(
+        default=None, description="ID УК, обслуживающей дом профиля"
+    )
+    profile_company_name: str | None = Field(
+        default=None, description="Название УК, обслуживающей дом профиля"
+    )
     consent_at: datetime | None = Field(
         default=None,
         description="Дата и время согласия пользователя на обработку персональных данных",

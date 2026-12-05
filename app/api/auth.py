@@ -18,6 +18,7 @@ from app.services.auth_service import (
     issue_register_code,
     register_resident,
 )
+from app.services.profile_service import build_user_profile
 
 router = APIRouter(prefix="/auth", tags=["Аутентификация и регистрация (F-01)"])
 
@@ -63,14 +64,7 @@ async def login(
     )
     return LoginResponse(
         access_token=token,
-        user=UserProfile(
-            user_id=user.user_id,
-            phone=user.phone,
-            full_name=user.full_name,
-            role=UserRoleCode(user.role_code),
-            company_id=user.company_id,
-            consent_at=user.consent_at,
-        ),
+        user=build_user_profile(user),
     )
 
 
@@ -119,14 +113,7 @@ async def register(
     )
     return LoginResponse(
         access_token=token,
-        user=UserProfile(
-            user_id=user.user_id,
-            phone=user.phone,
-            full_name=user.full_name,
-            role=UserRoleCode(user.role_code),
-            company_id=user.company_id,
-            consent_at=user.consent_at,
-        ),
+        user=build_user_profile(user),
     )
 
 
@@ -144,5 +131,10 @@ async def get_me(user: CurrentUser = Depends(get_current_user)) -> UserProfile:
         full_name=user.full_name,
         role=UserRoleCode(user.role),
         company_id=user.company_id,
+        profile_house_id=user.profile_house_id,
+        profile_address=user.profile_address,
+        profile_apartment=user.profile_apartment,
+        profile_company_id=user.profile_company_id,
+        profile_company_name=user.profile_company_name,
         consent_at=user.consent_at,
     )
