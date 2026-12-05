@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_db
 from app.core.security import CurrentUser, require_roles
 from app.schemas.common import RequestStatusCode, STATUS_NAMES, standard_error_responses
 from app.schemas.requests import (
@@ -6,6 +9,8 @@ from app.schemas.requests import (
     MasterTaskItemOut,
     RequestStatusActionOut,
 )
+from app.services.master_service import complete_master_task, list_master_tasks
+from app.services.request_service import format_deadline
 
 router = APIRouter(prefix="/master", tags=["Мастер (F-07, F-09)"])
 
@@ -15,43 +20,57 @@ router = APIRouter(prefix="/master", tags=["Мастер (F-07, F-09)"])
     response_model=list[MasterTaskItemOut],
     responses=standard_error_responses(401, 403),
     summary="Список задач, назначенных текущему мастеру",
-    description="**Доступ:** `master`. Включает контакт жителя, признак возврата и комментарий жителя.",
+    description=(
+        "**Доступ:** `master`.\n\n"
+        "Возвращает назначенные этому мастеру заявки с адресом, описанием, сроком, "
+        "телефоном жителя, контактными данными на месте (если заявка по другому адресу) "
+        "и информацией о возврате (`is_returned`, `return_comment`)."
+    ),
 )
 async def get_master_tasks(
     status_filter: RequestStatusCode | None = Query(default=None, alias="status"),
     user: CurrentUser = Depends(require_roles("master")),
+    db: AsyncSession = Depends(get_db),
 ) -> list[MasterTaskItemOut]:
-    items = [
-        MasterTaskItemOut(
-            request_id=123,
-            request_number="REQ-123",
-            address="г. Волжский, ул. Ленина, д. 97",
-            apartment="42",
-            description="Протекает кран на кухне под раковиной",
-            resident_phone="+79001112233",
-            status=RequestStatusCode.MASTER_ASSIGNED,
-            status_name=STATUS_NAMES[RequestStatusCode.MASTER_ASSIGNED],
-            is_returned=False,
-            return_comment=None,
-            deadline_display="11.11.2026 12:00",
-        ),
-        MasterTaskItemOut(
-            request_id=122,
-            request_number="REQ-122",
-            address="г. Волжский, ул. Ленина, д. 97",
-            apartment="18",
-            description="Не работает выключатель в прихожей",
-            resident_phone="+79005556677",
-            status=RequestStatusCode.MASTER_ASSIGNED,
-            status_name=STATUS_NAMES[RequestStatusCode.MASTER_ASSIGNED],
-            is_returned=True,
-            return_comment="Свет в коридоре снова мигает",
-            deadline_display="11.11.2026 15:00",
-        ),
-    ]
-    if status_filter is not None:
-        return [item for item in items if item.status == status_filter]
-    return items
+    rows = await list_master_tasks(
+        db=db,
+        master=user,
+        status_filter=status_filter.value if status_filter else None,
+    )
+    result: list[MasterTaskItemOut] = []
+    for req in rows:
+        sorted_history = sorted(req.history, key=lambda h: h.changed_at)
+        returned_entries = [
+            h for h in sorted_history if h.to_status_code == "returned"
+        ]
+        is_returned = len(returned_entries) > 0
+        return_comment = returned_entries[-1].comment if returned_entries else None
+
+        result.append(
+            MasterTaskItemOut(
+                request_id=req.request_id,
+                request_number=req.request_number,
+                category_name=req.category.name if req.category else "",
+                address=req.address,
+                apartment=req.apartment,
+                description=req.description,
+                resident_phone=req.resident.phone if req.resident else "",
+                is_alternate_address=req.is_alternate_address,
+                contact_name=req.contact_name,
+                contact_phone=req.contact_phone,
+                status=RequestStatusCode(req.status_code),
+                status_name=(
+                    req.status.name
+                    if req.status
+                    else STATUS_NAMES[RequestStatusCode(req.status_code)]
+                ),
+                is_returned=is_returned,
+                return_comment=return_comment,
+                deadline_at=req.deadline_at,
+                deadline_display=format_deadline(req.deadline_at),
+            )
+        )
+    return result
 
 
 @router.patch(
@@ -59,28 +78,29 @@ async def get_master_tasks(
     response_model=RequestStatusActionOut,
     responses=standard_error_responses(401, 403, 404, 409),
     summary="Отметить заявку выполненной",
-    description="**Доступ:** `master` (только назначенная ему заявка). Переводит статус в `pending_confirmation`.",
+    description=(
+        "**Доступ:** `master` (только по назначенной ему заявке из статуса `master_assigned`).\n\n"
+        "Переводит заявку в статус `pending_confirmation` («Ожидает подтверждения»), "
+        "записывает событие в историю и ставит уведомление жителю в очередь."
+    ),
 )
 async def complete_task(
     request_id: int,
-    payload: CompleteTaskIn,
+    payload: CompleteTaskIn = Body(default_factory=CompleteTaskIn),
     user: CurrentUser = Depends(require_roles("master")),
+    db: AsyncSession = Depends(get_db),
 ) -> RequestStatusActionOut:
-    if request_id == 999:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
-    if request_id == 200:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Заявка назначена другому мастеру (NFR-07)",
-        )
-    if request_id == 100:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Заявка должна находиться в статусе «Мастер назначен»",
-        )
-    return RequestStatusActionOut(
+    updated = await complete_master_task(
+        db=db,
+        master=user,
         request_id=request_id,
-        request_number=f"REQ-{request_id}",
-        status=RequestStatusCode.PENDING_CONFIRMATION,
-        status_name=STATUS_NAMES[RequestStatusCode.PENDING_CONFIRMATION],
+    )
+    return RequestStatusActionOut(
+        request_id=updated.request_id,
+        request_number=updated.request_number,
+        status=RequestStatusCode(updated.status_code),
+        status_name=STATUS_NAMES[RequestStatusCode(updated.status_code)],
+        master_id=updated.master_id,
+        deadline_at=updated.deadline_at,
+        deadline_display=format_deadline(updated.deadline_at),
     )

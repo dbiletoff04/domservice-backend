@@ -241,14 +241,19 @@ class MasterOptionOut(BaseModel):
 class MasterTaskItemOut(BaseModel):
     request_id: int
     request_number: str
+    category_name: str
     address: str
     apartment: str
     description: str
     resident_phone: str
+    is_alternate_address: bool = False
+    contact_name: str | None = None
+    contact_phone: str | None = None
     status: RequestStatusCode
     status_name: str
     is_returned: bool = False
     return_comment: str | None = None
+    deadline_at: datetime | None = None
     deadline_display: str
 
 
