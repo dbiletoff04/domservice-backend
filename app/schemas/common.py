@@ -15,6 +15,7 @@ class RequestStatusCode(StrEnum):
     PENDING_CONFIRMATION = "pending_confirmation"
     CLOSED = "closed"
     RETURNED = "returned"
+    REJECTED = "rejected"
 
 
 STATUS_NAMES: dict[RequestStatusCode, str] = {
@@ -23,6 +24,7 @@ STATUS_NAMES: dict[RequestStatusCode, str] = {
     RequestStatusCode.PENDING_CONFIRMATION: "Ожидает подтверждения",
     RequestStatusCode.CLOSED: "Закрыта",
     RequestStatusCode.RETURNED: "Возвращена",
+    RequestStatusCode.REJECTED: "Отклонена",
 }
 
 
@@ -36,11 +38,23 @@ class ErrorResponse(BaseModel):
 
 def standard_error_responses(*codes: int) -> dict[int, dict]:
     examples = {
-        400: ("Неверный запрос / нарушение бизнес-правила", {"detail": "Необходимо подтвердить согласие на обработку персональных данных"}),
-        401: ("Пользователь не авторизован", {"detail": "Требуется авторизация. Передайте Bearer-токен."}),
-        403: ("Доступ запрещён (нет прав или чужая заявка)", {"detail": "Доступ к чужой заявке запрещён (NFR-07)"}),
+        400: (
+            "Неверный запрос / нарушение бизнес-правила",
+            {"detail": "Необходимо подтвердить согласие на обработку персональных данных"},
+        ),
+        401: (
+            "Пользователь не авторизован",
+            {"detail": "Требуется авторизация. Передайте Bearer-токен."},
+        ),
+        403: (
+            "Доступ запрещён (нет прав или чужая заявка)",
+            {"detail": "Доступ к чужой заявке запрещён (NFR-07)"},
+        ),
         404: ("Объект не найден", {"detail": "Заявка не найдена"}),
-        409: ("Конфликт статуса заявки", {"detail": "Действие недопустимо для текущего статуса заявки"}),
+        409: (
+            "Конфликт статуса заявки",
+            {"detail": "Действие недопустимо для текущего статуса заявки"},
+        ),
     }
     return {
         code: {

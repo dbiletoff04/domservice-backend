@@ -1,7 +1,17 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Identity, Integer, String, Text, func
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 
@@ -33,6 +43,27 @@ class ManagementCompany(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+    houses = relationship("House", back_populates="company")
+
+
+class House(Base):
+    __tablename__ = "house"
+    __table_args__ = (Index("ix_house_company_id", "company_id"),)
+
+    house_id: Mapped[int] = mapped_column(
+        Integer, Identity(always=False), primary_key=True
+    )
+    address: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    company_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "management_company.company_id", onupdate="CASCADE", ondelete="SET NULL"
+        ),
+        nullable=True,
+    )
+
+    company = relationship("ManagementCompany", back_populates="houses", lazy="selectin")
 
 
 class ProblemCategory(Base):

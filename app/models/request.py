@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -22,9 +23,17 @@ from app.core.database import Base
 class Request(Base):
     __tablename__ = "request"
     __table_args__ = (
+        CheckConstraint(
+            "(NOT is_alternate_address) OR ("
+            "contact_name IS NOT NULL AND length(trim(contact_name)) > 0 "
+            "AND contact_phone IS NOT NULL AND length(trim(contact_phone)) > 0"
+            ")",
+            name="chk_request_alternate_contacts",
+        ),
         Index("ix_request_status_code", "status_code"),
         Index("ix_request_resident_id", "resident_id"),
         Index("ix_request_master_id", "master_id"),
+        Index("ix_request_house_id", "house_id"),
         Index("ix_request_company_status", "company_id", "status_code"),
         Index("ix_request_created_at", desc("created_at")),
         Index(
@@ -60,6 +69,11 @@ class Request(Base):
         ),
         nullable=False,
     )
+    house_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("house.house_id", onupdate="CASCADE", ondelete="RESTRICT"),
+        nullable=False,
+    )
     category_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey(
@@ -69,6 +83,11 @@ class Request(Base):
     )
     address: Mapped[str] = mapped_column(String(255), nullable=False)
     apartment: Mapped[str] = mapped_column(String(16), nullable=False)
+    is_alternate_address: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    contact_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    contact_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
     description: Mapped[str] = mapped_column(String(1000), nullable=False)
     status_code: Mapped[str] = mapped_column(
         String(32),
@@ -98,6 +117,7 @@ class Request(Base):
     resident = relationship("AppUser", foreign_keys=[resident_id], lazy="selectin")
     master = relationship("AppUser", foreign_keys=[master_id], lazy="selectin")
     company = relationship("ManagementCompany", lazy="selectin")
+    house = relationship("House", foreign_keys=[house_id], lazy="selectin")
     category = relationship("ProblemCategory", lazy="joined")
     status = relationship("RequestStatus", lazy="joined")
     history = relationship(
@@ -117,6 +137,12 @@ class Request(Base):
 class RequestStatusHistory(Base):
     __tablename__ = "request_status_history"
     __table_args__ = (
+        CheckConstraint(
+            "(to_status_code <> 'rejected') OR ("
+            "comment IS NOT NULL AND length(trim(comment)) > 0"
+            ")",
+            name="chk_history_rejected_comment",
+        ),
         Index("ix_history_request_changed", "request_id", "changed_at"),
     )
 

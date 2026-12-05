@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -16,7 +16,7 @@ from app.core.messages import (
     format_status_notification,
 )
 from app.core.security import CurrentUser
-from app.models.references import ManagementCompany, ProblemCategory
+from app.models.references import House, ManagementCompany, ProblemCategory
 from app.models.request import Request, RequestStatusHistory
 from app.models.user import AppUser
 from app.schemas.requests import CreateRequestIn, DemoChangeStatusIn
@@ -64,7 +64,6 @@ async def create_resident_request(
     """
     Атомарно (в одной транзакции) сохраняет заявку с номером REQ-<id>,
     первую запись истории и уведомление в очередь (NFR-03).
-    При повторе с тем же Idempotency-Key и теми же данными возвращает прежнюю заявку (Р8).
     """
     submission_uuid: uuid.UUID | None = None
     fingerprint: str | None = None
@@ -87,11 +86,6 @@ async def create_resident_request(
         )
         if existing is not None:
             if existing.submission_fingerprint == fingerprint:
-                logger.info(
-                    "[IDEMPOTENCY] Повторный запрос с тем же Idempotency-Key=%s -> возвращена %s",
-                    submission_uuid,
-                    existing.request_number,
-                )
                 return existing
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -110,14 +104,32 @@ async def create_resident_request(
             detail=UI_ERROR_CATEGORY_REQUIRED,
         )
 
-    company = await db.scalar(
-        select(ManagementCompany).order_by(ManagementCompany.company_id.asc())
-    )
-    if company is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="В системе не настроена управляющая компания",
+    house = await db.scalar(
+        select(House).where(
+            func.lower(func.trim(House.address)) == payload.address.strip().lower()
         )
+    )
+
+    if house is not None:
+        if house.company_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Выбранный дом не привязан к управляющей компании",
+            )
+        company_id = house.company_id
+    else:
+        company = await db.scalar(
+            select(ManagementCompany).order_by(ManagementCompany.company_id.asc())
+        )
+        if company is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="В системе не настроена управляющая компания",
+            )
+        company_id = company.company_id
+        house = House(address=payload.address.strip(), company_id=company_id)
+        db.add(house)
+        await db.flush()
 
     temp_number = f"TMP-{secrets.token_hex(5)}"
     new_request = Request(
@@ -125,10 +137,12 @@ async def create_resident_request(
         submission_key=submission_uuid,
         submission_fingerprint=fingerprint,
         resident_id=user.user_id,
-        company_id=company.company_id,
+        company_id=company_id,
+        house_id=house.house_id,
         category_id=category.category_id,
-        address=payload.address,
+        address=house.address,
         apartment=payload.apartment,
+        is_alternate_address=False,
         description=payload.description,
         status_code="accepted",
     )
@@ -182,11 +196,6 @@ async def create_resident_request(
             detail=UI_ERROR_SEND_FAILED,
         ) from exc
 
-    logger.info(
-        "[REQUEST] Создана заявка %s (id=%s), записана история и поставлено уведомление в очередь",
-        new_request.request_number,
-        new_request.request_id,
-    )
     return new_request
 
 
@@ -195,7 +204,6 @@ async def list_resident_requests(
     user: CurrentUser,
     status_filter: str | None = None,
 ) -> list[Request]:
-    """Возвращает только заявки текущего жителя (от новых к старым)."""
     stmt = (
         select(Request)
         .options(
@@ -216,10 +224,6 @@ async def get_request_detail_for_user(
     request_id: int,
     user: CurrentUser,
 ) -> Request:
-    """
-    Возвращает полную карточку заявки с историей статусов.
-    Проверяет права доступа по ролям (NFR-07).
-    """
     stmt = (
         select(Request)
         .options(
@@ -258,18 +262,13 @@ async def get_request_detail_for_user(
     return req
 
 
-# TEMPORARY (ЛР6): служебная смена статуса для демонстрации работы уведомлений.
-# В ЛР7 заменяется рабочим местом диспетчера (F-06) и мастера (F-07).
+# TEMPORARY (ЛР6): служебная смена статуса (заменяется в ЛР7)
 async def demo_change_request_status(
     db: AsyncSession,
     request_id: int,
     user: CurrentUser,
     payload: DemoChangeStatusIn,
 ) -> tuple[Request, str, str]:
-    """
-    ВРЕМЕННАЯ ФУНКЦИЯ (ЛР6): меняет статус заявки, пишет строку в историю
-    и ставит уведомление жителю в очередь. В ЛР7 заменяется логикой диспетчера и мастера.
-    """
     if not settings.app_debug:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -327,6 +326,7 @@ async def demo_change_request_status(
         request_number=req.request_number,
         master_name=master_name,
         deadline_display=deadline_str,
+        reason=payload.comment,
     )
 
     try:
@@ -353,10 +353,4 @@ async def demo_change_request_status(
         await db.rollback()
         raise
 
-    logger.info(
-        "[TEMPORARY ЛР6] Статус заявки %s изменён: %s -> %s; уведомление поставлено в очередь",
-        req.request_number,
-        old_status,
-        new_status,
-    )
     return req, old_status, notification_text

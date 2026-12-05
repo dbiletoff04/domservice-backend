@@ -1,4 +1,5 @@
 from app.models.references import (
+    House,
     ManagementCompany,
     ProblemCategory,
     RequestStatus,
@@ -11,6 +12,7 @@ __all__ = [
     "UserRole",
     "RequestStatus",
     "ManagementCompany",
+    "House",
     "ProblemCategory",
     "AppUser",
     "Request",
