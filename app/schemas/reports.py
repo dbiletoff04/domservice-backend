@@ -9,11 +9,14 @@ class GisReportRowOut(BaseModel):
     apartment: str
     category_name: str
     status: RequestStatusCode
+    status_name: str
     created_at: datetime
     closed_at: datetime | None = None
 
 
 class GisReportPreviewOut(BaseModel):
+    company_id: int
+    company_name: str
     period_label: str
     start_date: date
     end_date: date
