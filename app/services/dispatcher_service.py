@@ -15,7 +15,11 @@ from app.core.security import CurrentUser
 from app.models.references import House, ProblemCategory
 from app.models.request import Request, RequestStatusHistory
 from app.models.user import AppUser
-from app.schemas.requests import AssignMasterIn, DispatcherCreateRequestIn
+from app.schemas.requests import (
+    AssignMasterIn,
+    DispatcherCreateRequestIn,
+    RejectWorkIn_Dispatcher,
+)
 from app.services.auth_service import find_user_by_phone, normalize_phone
 from app.services.notification_service import enqueue_notification
 from app.services.request_service import format_deadline
@@ -232,15 +236,10 @@ async def assign_master_to_request(
     request_id: int,
     payload: AssignMasterIn,
 ) -> Request:
-    """
-    Назначает или повторно назначает мастера и плановый срок на заявку своей УК.
-    Допустимо только для статусов accepted, returned и master_assigned (переназначение).
-    """
+    """Назначает или повторно назначает мастера и плановый срок на заявку своей УК."""
     company_id = _require_dispatcher_company(dispatcher)
 
-    req = await db.scalar(
-        select(Request).where(Request.request_id == request_id)
-    )
+    req = await db.scalar(select(Request).where(Request.request_id == request_id))
     if req is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -257,9 +256,7 @@ async def assign_master_to_request(
             detail=f"Нельзя назначить мастера для заявки в статусе «{req.status_code}»",
         )
 
-    master = await db.scalar(
-        select(AppUser).where(AppUser.user_id == payload.master_id)
-    )
+    master = await db.scalar(select(AppUser).where(AppUser.user_id == payload.master_id))
     if master is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -324,5 +321,79 @@ async def assign_master_to_request(
         old_status,
         master.user_id,
         deadline_str,
+    )
+    return req
+
+
+async def reject_request_by_dispatcher(
+    db: AsyncSession,
+    dispatcher: CurrentUser,
+    request_id: int,
+    payload: RejectWorkIn_Dispatcher,
+) -> Request:
+    """
+    Отклонение ошибочно направленной заявки диспетчером своей УК (US-D8, Р2):
+    - доступно только диспетчеру той же УК (403 на чужую УК);
+    - допустимо только из статуса accepted («Принята», до назначения мастера -> иначе 409);
+    - сохраняет причину из Д6 в history.comment, переводит заявку в rejected
+      и ставит уведомление жителю через функцию из Д5.
+    """
+    company_id = _require_dispatcher_company(dispatcher)
+
+    req = await db.scalar(select(Request).where(Request.request_id == request_id))
+    if req is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Заявка не найдена",
+        )
+    if req.company_id != company_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Нет доступа к заявке другой управляющей компании",
+        )
+    if req.status_code != "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Отклонить заявку можно только из статуса «Принята» до назначения мастера",
+        )
+
+    old_status = req.status_code
+    req.status_code = "rejected"
+
+    notification_text = format_status_notification(
+        status_code="rejected",
+        request_number=req.request_number,
+        rejected_reason=payload.reason,
+    )
+
+    try:
+        history_entry = RequestStatusHistory(
+            request_id=req.request_id,
+            from_status_code=old_status,
+            to_status_code="rejected",
+            actor_id=dispatcher.user_id,
+            comment=payload.reason,
+        )
+        db.add(history_entry)
+
+        enqueue_notification(
+            db=db,
+            request_id=req.request_id,
+            recipient_id=req.resident_id,
+            status_code="rejected",
+            message_text=notification_text,
+        )
+
+        await db.commit()
+        await db.refresh(req)
+    except Exception:
+        await db.rollback()
+        raise
+
+    logger.info(
+        "[DISPATCHER] Заявка %s отклонена диспетчером user_id=%s, причина: %s",
+        req.request_number,
+        dispatcher.user_id,
+        payload.reason,
     )
     return req

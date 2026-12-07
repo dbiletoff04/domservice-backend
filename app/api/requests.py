@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import CurrentUser, require_roles
+from app.models.request import Request
 from app.schemas.common import RequestStatusCode, STATUS_NAMES, standard_error_responses
 from app.schemas.requests import (
     ConfirmWorkIn,
@@ -25,6 +26,16 @@ from app.services.request_service import (
 )
 
 router = APIRouter(prefix="/requests", tags=["Заявки жителя (F-02, F-03, F-04, F-08)"])
+
+
+def _extract_rejection_reason(req: Request) -> str | None:
+    if req.status_code != "rejected":
+        return None
+    rejected_events = [
+        h for h in sorted(req.history, key=lambda x: x.changed_at)
+        if h.to_status_code == "rejected"
+    ]
+    return rejected_events[-1].comment if rejected_events else None
 
 
 @router.post(
@@ -113,6 +124,7 @@ async def get_my_requests(
                 if req.status
                 else STATUS_NAMES[RequestStatusCode(req.status_code)]
             ),
+            rejection_reason=_extract_rejection_reason(req),
             deadline_at=req.deadline_at,
             deadline_display=format_deadline(req.deadline_at),
             created_at=req.created_at,
@@ -183,6 +195,7 @@ async def get_request_detail(
             if req.status
             else STATUS_NAMES[RequestStatusCode(req.status_code)]
         ),
+        rejection_reason=_extract_rejection_reason(req),
         master_name=master_name,
         resident_phone=(
             req.resident.phone

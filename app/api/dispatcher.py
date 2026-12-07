@@ -9,6 +9,7 @@ from app.schemas.requests import (
     DispatcherCreateRequestIn,
     DispatcherRequestItemOut,
     MasterOptionOut,
+    RejectWorkIn_Dispatcher,
     RequestCreatedOut,
     RequestStatusActionOut,
 )
@@ -17,6 +18,7 @@ from app.services.dispatcher_service import (
     create_request_by_phone,
     list_uk_masters,
     list_uk_requests,
+    reject_request_by_dispatcher,
 )
 from app.services.request_service import format_deadline
 
@@ -54,6 +56,14 @@ async def get_dispatcher_requests(
         ]
         is_returned = len(returned_entries) > 0
         return_comment = returned_entries[-1].comment if returned_entries else None
+        rejected_entries = [
+            h for h in sorted_history if h.to_status_code == "rejected"
+        ]
+        rejection_reason = (
+            rejected_entries[-1].comment
+            if req.status_code == "rejected" and rejected_entries
+            else None
+        )
         master_name = (
             (req.master.full_name or req.master.phone) if req.master else None
         )
@@ -74,6 +84,7 @@ async def get_dispatcher_requests(
                     if req.status
                     else STATUS_NAMES[RequestStatusCode(req.status_code)]
                 ),
+                rejection_reason=rejection_reason,
                 deadline_at=req.deadline_at,
                 deadline_display=format_deadline(req.deadline_at),
                 created_at=req.created_at,
@@ -186,4 +197,40 @@ async def assign_master(
         master_id=updated.master_id,
         deadline_at=updated.deadline_at,
         deadline_display=format_deadline(updated.deadline_at),
+    )
+
+
+@router.patch(
+    "/requests/{request_id}/reject",
+    response_model=RequestStatusActionOut,
+    responses=standard_error_responses(401, 403, 404, 409),
+    summary="Отклонить заявку диспетчером (US-D8)",
+    description=(
+        "**Доступ:** `dispatcher` (только по заявке своей УК из статуса `accepted` до назначения мастера).\n\n"
+        "Проверяет обязательную причину по схеме `RejectWorkIn_Dispatcher` (Д6), "
+        "переводит заявку в статус `rejected` («Отклонена»), сохраняет причину в истории "
+        "и ставит уведомление жителю через функцию Д5."
+    ),
+)
+async def reject_request_dispatcher(
+    request_id: int,
+    payload: RejectWorkIn_Dispatcher,
+    user: CurrentUser = Depends(require_roles("dispatcher")),
+    db: AsyncSession = Depends(get_db),
+) -> RequestStatusActionOut:
+    updated = await reject_request_by_dispatcher(
+        db=db,
+        dispatcher=user,
+        request_id=request_id,
+        payload=payload,
+    )
+    return RequestStatusActionOut(
+        request_id=updated.request_id,
+        request_number=updated.request_number,
+        status=RequestStatusCode(updated.status_code),
+        status_name=STATUS_NAMES[RequestStatusCode(updated.status_code)],
+        master_id=updated.master_id,
+        deadline_at=updated.deadline_at,
+        deadline_display=format_deadline(updated.deadline_at),
+        comment=payload.reason,
     )

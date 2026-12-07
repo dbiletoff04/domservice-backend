@@ -243,6 +243,7 @@ async def list_resident_requests(
             selectinload(Request.status),
             selectinload(Request.company),
             selectinload(Request.house),
+            selectinload(Request.history),
         )
         .where(Request.resident_id == user.user_id)
     )

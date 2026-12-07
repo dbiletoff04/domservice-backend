@@ -132,6 +132,10 @@ class RequestSummaryOut(BaseModel):
     is_alternate_address: bool = False
     status: RequestStatusCode
     status_name: str
+    rejection_reason: str | None = Field(
+        default=None,
+        description="Причина отклонения (заполнена, если статус «Отклонена»)",
+    )
     deadline_at: datetime | None = None
     deadline_display: str
     created_at: datetime
@@ -163,6 +167,10 @@ class RequestDetailOut(BaseModel):
     description: str
     status: RequestStatusCode
     status_name: str
+    rejection_reason: str | None = Field(
+        default=None,
+        description="Причина отклонения диспетчером (заполнена для статуса «Отклонена»)",
+    )
     master_name: str | None = None
     resident_phone: str | None = Field(
         default=None, description="Телефон жителя (передаётся мастеру и диспетчеру)"
@@ -228,7 +236,7 @@ class RejectWorkIn_Dispatcher(BaseModel):
         return value
 
     model_config = ConfigDict(
-        json_schema_extra={"example": {"reason": "Дом не относится к нашей управляющей компании"}}
+        json_schema_extra={"example": {"reason": "Дом обслуживает другая УК"}}
     )
 
 
