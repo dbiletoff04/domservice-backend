@@ -107,7 +107,6 @@ async def build_gis_report(
     )
     requests = list((await db.scalars(stmt)).all())
 
-    # Передаём статусы выбранных заявок в функцию Д7
     status_list = [req.status_code for req in requests]
     metrics = check_requests(status_list)
 
@@ -160,49 +159,71 @@ async def build_gis_report(
 
 
 def render_gis_report_csv(report: GisReportPreviewOut) -> bytes:
-    """Формирует CSV-файл отчёта (UTF-8 с BOM для корректного открытия в Excel)."""
+    """Формирует человекочитаемый CSV-файл отчёта на русском языке (UTF-8 с BOM для Excel)."""
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=";", lineterminator="\n")
 
     writer.writerow(
         [
-            "request_number",
-            "address",
-            "apartment",
-            "category",
-            "status",
-            "status_name",
-            "created_at",
-            "closed_at",
-            "note",
+            "Управляющая компания",
+            report.company_name,
+            "Период",
+            f"{report.start_date.strftime('%d.%m.%Y')} - {report.end_date.strftime('%d.%m.%Y')}",
+            "Статус отчёта",
+            "Требует проверки" if report.requires_review else "Готов к сдаче",
+        ]
+    )
+    writer.writerow([])
+    writer.writerow(
+        [
+            "Номер заявки",
+            "Адрес дома",
+            "Квартира",
+            "Категория проблемы",
+            "Статус",
+            "Дата подачи",
+            "Дата закрытия",
+            "Примечание",
         ]
     )
 
-    for row in report.rows:
-        note = "Требует проверки" if is_request_unclosed(row.status.value) else ""
+    if not report.rows:
         writer.writerow(
             [
-                row.request_number,
-                row.address,
-                row.apartment,
-                row.category_name,
-                row.status.value,
-                row.status_name,
-                row.created_at.isoformat(),
-                row.closed_at.isoformat() if row.closed_at else "",
-                note,
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "Заявок за выбранный период не найдено",
             ]
         )
+    else:
+        for row in report.rows:
+            note = "Требует проверки" if is_request_unclosed(row.status.value) else ""
+            writer.writerow(
+                [
+                    row.request_number,
+                    row.address,
+                    row.apartment,
+                    row.category_name,
+                    row.status_name,
+                    row.created_at.strftime("%d.%m.%Y %H:%M"),
+                    row.closed_at.strftime("%d.%m.%Y %H:%M") if row.closed_at else "—",
+                    note,
+                ]
+            )
 
-    summary_note = "Требует проверки" if report.requires_review else "Готов"
+    writer.writerow([])
     writer.writerow(
         [
             "ИТОГО",
-            report.company_name,
-            f"{report.start_date}..{report.end_date}",
-            f"Всего: {report.total_requests}",
+            f"Всего заявок: {report.total_requests}",
             f"Незакрытых: {report.unclosed_requests}",
-            summary_note,
+            "",
+            "Требует проверки" if report.requires_review else "Все заявки завершены",
             "",
             "",
             report.warning or "",

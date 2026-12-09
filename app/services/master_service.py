@@ -43,12 +43,16 @@ async def complete_master_task(
 ) -> Request:
     """
     Отметка «Выполнено» мастером:
-    - проверяет существование заявки (404);
-    - проверяет, что заявка назначена именно этому мастеру (403, NFR-07);
-    - проверяет допустимость перехода (только из master_assigned -> 409);
-    - переводит в pending_confirmation, пишет историю и ставит уведомление в очередь.
+    - для жителя, зарегистрированного в приложении (consent_at заполнен),
+      переводит заявку в pending_confirmation (ожидает подтверждения жителем);
+    - для телефонного обращения жителя без аккаунта в приложении (consent_at is None)
+      сразу переводит заявку в closed (Т7, Сценарий 4).
     """
-    req = await db.scalar(select(Request).where(Request.request_id == request_id))
+    req = await db.scalar(
+        select(Request)
+        .options(selectinload(Request.resident))
+        .where(Request.request_id == request_id)
+    )
     if req is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -68,15 +72,27 @@ async def complete_master_task(
         )
 
     old_status = req.status_code
-    req.status_code = "pending_confirmation"
+    is_phone_only_resident = req.resident is not None and req.resident.consent_at is None
+
+    if is_phone_only_resident:
+        target_status = "closed"
+        history_comment = (
+            "Мастер отметил работу выполненной "
+            "(заявка закрыта автоматически: обращение по телефону без личного кабинета)"
+        )
+    else:
+        target_status = "pending_confirmation"
+        history_comment = "Мастер отметил работу выполненной"
+
+    req.status_code = target_status
 
     try:
         history_entry = RequestStatusHistory(
             request_id=req.request_id,
             from_status_code=old_status,
-            to_status_code="pending_confirmation",
+            to_status_code=target_status,
             actor_id=master.user_id,
-            comment="Мастер отметил работу выполненной",
+            comment=history_comment,
         )
         db.add(history_entry)
 
@@ -84,9 +100,9 @@ async def complete_master_task(
             db=db,
             request_id=req.request_id,
             recipient_id=req.resident_id,
-            status_code="pending_confirmation",
+            status_code=target_status,
             message_text=format_status_notification(
-                status_code="pending_confirmation",
+                status_code=target_status,
                 request_number=req.request_number,
             ),
         )
@@ -98,8 +114,9 @@ async def complete_master_task(
         raise
 
     logger.info(
-        "[MASTER] Мастер user_id=%s отметил выполнение заявки %s (статус -> pending_confirmation)",
+        "[MASTER] Мастер user_id=%s отметил выполнение заявки %s (статус -> %s)",
         master.user_id,
         req.request_number,
+        target_status,
     )
     return req

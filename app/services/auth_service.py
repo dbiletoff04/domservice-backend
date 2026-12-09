@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.messages import (
@@ -15,6 +16,7 @@ from app.core.messages import (
     UI_ERROR_WRONG_CODE,
 )
 from app.core.security import create_access_token
+from app.models.references import House
 from app.models.user import AppUser
 
 logger = logging.getLogger("domservice.sms_auth")
@@ -27,14 +29,13 @@ class SmsCodeRecord:
     attempts: int = 0
 
 
-# Хранилище одноразовых кодов по ключу (назначение: "login" | "register", телефон)
 _SMS_CODES: dict[tuple[str, str], SmsCodeRecord] = {}
 
 
 def normalize_phone(raw_phone: str) -> str:
     """
     Приводит корректный российский номер к виду 7XXXXXXXXXX (11 цифр, без '+').
-    Отклоняет любые буквы, лишние символы, нехватку цифр при префиксе +7/8/7 и лишние цифры.
+    Отклоняет любые буквы, лишние символы, нехватку цифр и лишние цифры.
     """
     cleaned = re.sub(r"[\s\-\(\)]+", "", raw_phone.strip())
     if not cleaned or not re.fullmatch(r"\+?\d+", cleaned):
@@ -68,6 +69,7 @@ async def find_user_by_phone(db: AsyncSession, canonical_phone: str) -> AppUser 
     candidates = [canonical_phone, f"+{canonical_phone}"]
     return await db.scalar(
         select(AppUser)
+        .options(selectinload(AppUser.profile_house).selectinload(House.company))
         .where(AppUser.phone.in_(candidates))
         .order_by(AppUser.user_id.asc())
     )
@@ -110,10 +112,13 @@ def consume_sms_code(purpose: str, phone: str) -> None:
 
 
 async def issue_login_code(db: AsyncSession, raw_phone: str) -> tuple[str, int]:
-    """Запрос кода для АВТОРИЗАЦИИ: только если пользователь уже существует в БД."""
+    """
+    Запрос кода для АВТОРИЗАЦИИ: только для пользователей,
+    зарегистрированных в личном кабинете (consent_at заполнен).
+    """
     phone = normalize_phone(raw_phone)
     user = await find_user_by_phone(db, phone)
-    if user is None:
+    if user is None or user.consent_at is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=UI_ERROR_PHONE_NOT_FOUND,
@@ -142,10 +147,10 @@ async def authenticate_with_sms(
     raw_phone: str,
     code: str,
 ) -> tuple[str, AppUser]:
-    """АВТОРИЗАЦИЯ существующего пользователя: не создаёт новых записей и не спрашивает согласие."""
+    """АВТОРИЗАЦИЯ существующего пользователя приложения (без создания новых записей)."""
     phone = normalize_phone(raw_phone)
     user = await find_user_by_phone(db, phone)
-    if user is None:
+    if user is None or user.consent_at is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=UI_ERROR_PHONE_NOT_FOUND,
@@ -165,10 +170,13 @@ async def authenticate_with_sms(
 
 
 async def issue_register_code(db: AsyncSession, raw_phone: str) -> tuple[str, int]:
-    """Запрос кода для РЕГИСТРАЦИИ: только если такого номера ещё нет в БД."""
+    """
+    Запрос кода для РЕГИСТРАЦИИ: разрешён, если пользователя нет в БД
+    либо он ранее был внесён диспетчером только по телефону (consent_at is None).
+    """
     phone = normalize_phone(raw_phone)
     existing = await find_user_by_phone(db, phone)
-    if existing is not None:
+    if existing is not None and existing.consent_at is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Пользователь с таким номером телефона уже зарегистрирован. Выполните вход.",
@@ -197,10 +205,10 @@ async def register_resident(
     code: str,
     consent_accepted: bool,
 ) -> tuple[str, AppUser]:
-    """РЕГИСТРАЦИЯ нового жителя: требует ФИО, СМС-код и обязательное согласие на ПДн."""
+    """РЕГИСТРАЦИЯ нового жителя в личном кабинете (ФИО + согласие ПДн)."""
     phone = normalize_phone(raw_phone)
     existing = await find_user_by_phone(db, phone)
-    if existing is not None:
+    if existing is not None and existing.consent_at is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Пользователь с таким номером телефона уже зарегистрирован. Выполните вход.",
@@ -217,23 +225,30 @@ async def register_resident(
     consume_sms_code("register", phone)
 
     now = datetime.now(timezone.utc)
-    new_user = AppUser(
-        phone=phone,
-        full_name=full_name,
-        role_code="resident",
-        company_id=None,
-        consent_at=now,
-    )
-    db.add(new_user)
-    await db.commit()
-    await db.refresh(new_user)
+    if existing is not None:
+        # Активация учётной записи жителя, ранее созданной диспетчером по телефону
+        existing.full_name = full_name
+        existing.consent_at = now
+        user_obj = existing
+    else:
+        user_obj = AppUser(
+            phone=phone,
+            full_name=full_name,
+            role_code="resident",
+            company_id=None,
+            consent_at=now,
+        )
+        db.add(user_obj)
 
-    token = create_access_token(new_user)
+    await db.commit()
+    await db.refresh(user_obj)
+
+    token = create_access_token(user_obj)
     logger.info(
         "[REGISTER] Зарегистрирован житель: user_id=%s, phone=%s, full_name=%s, consent_at=%s",
-        new_user.user_id,
-        new_user.phone,
-        new_user.full_name,
+        user_obj.user_id,
+        user_obj.phone,
+        user_obj.full_name,
         now.isoformat(),
     )
-    return token, new_user
+    return token, user_obj
